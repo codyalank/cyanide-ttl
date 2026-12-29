@@ -11,6 +11,7 @@
 #import "AppDelegate.h"            // round 31: cyanide_launch_trace
 #import "SettingsViewController.h"
 #import "tweaks/location_services.h"
+#import "tweaks/cyanide_ttl.h"   // Hotspot TTL one-shot (cyanide://ttl/<value>)
 #import "installer/InstallProgressViewController.h"
 #import "UpdateChecker.h"
 #import "FileBrowserViewController.h"
@@ -272,6 +273,12 @@ static BOOL scene_is_carplay_url(NSURL *url) {
 static BOOL scene_is_power_url(NSURL *url) {
     NSString *host = url.host.lowercaseString;
     return [host isEqualToString:@"respring"] || [host isEqualToString:@"reboot"];
+}
+
+// Hotspot TTL one-shot. cyanide://ttl/65 writes net.inet.ip.ttl and
+// net.inet6.ip6.hlim via a RemoteCall into thermalmonitord. Non-persistent.
+static BOOL scene_is_ttl_url(NSURL *url) {
+    return [url.host.lowercaseString isEqualToString:@"ttl"];
 }
 
 - (BOOL)acceptLinkURL:(NSURL *)url {
@@ -855,6 +862,53 @@ static const double kQuietMinPhase = 0.35;   // a phase stays readable at least 
     });
 }
 
+// Hotspot TTL. URL shape: cyanide://ttl/<value>  (default 65 if omitted).
+// Writes net.inet.ip.ttl + net.inet6.ip6.hlim system-wide via a one-shot
+// RemoteCall into thermalmonitord. Non-persistent — resets on reboot.
+//
+// Debug-grade wiring: runs on the main thread (short call), shows the result
+// as an alert. No cover screens, no card removal, no Shortcuts return. If
+// this proves out against AT&T, promote to a Settings → One-Time Changes row.
+- (void)handleTTLURL:(NSURL *)url completion:(CYLocationRequestCompletion)requester {
+    if (self.actionInProgress) {
+        NSString *busy = @"Another Cyanide request is in progress.";
+        scene_announce(busy);
+        if (requester) requester(NO, busy);
+        return;
+    }
+
+    // Parse the value out of the path (cyanide://ttl/65 → "65"). Default 65.
+    int value = 65;
+    NSString *path = url.path;
+    if (path.length > 1) {
+        NSString *tail = [path substringFromIndex:1];   // strip leading '/'
+        NSInteger parsed = tail.integerValue;
+        if (parsed >= 1 && parsed <= 255) value = (int)parsed;
+    }
+
+    self.actionInProgress = YES;
+    self.actionGeneration++;
+
+    __weak typeof(self) weakSelf = self;
+    int capturedValue = value;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        bool ok = cyanide_ttl_apply(capturedValue);
+        int after_v4 = -1, after_v6 = -1;
+        (void)cyanide_ttl_read(&after_v4, &after_v6);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) me = weakSelf;
+            if (!me) { if (requester) requester(ok, ok ? @"" : @"TTL write failed."); return; }
+            me.actionInProgress = NO;
+            NSString *msg = [NSString stringWithFormat:
+                @"Target TTL = %d\nip.ttl = %d\nip6.hlim = %d\n\n%@",
+                capturedValue, after_v4, after_v6,
+                ok ? @"Applied. Resets on reboot — re-run then." :
+                     @"Write did not verifiably stick. Check the log."];
+            [me showAlertTitle:ok ? @"Hotspot TTL" : @"Hotspot TTL failed" message:msg];
+            if (requester) requester(ok, ok ? @"" : @"TTL write did not verifiably complete.");
+        });
+    });
+}
 - (void)handleActionURL:(NSURL *)url completion:(CYLocationRequestCompletion)requester coldLaunched:(BOOL)cold {
     [self handleActionURL:url completion:requester coldLaunched:cold
            broughtToFront:cold || !g_scene_visit_user_owned];
@@ -903,6 +957,10 @@ static const double kQuietMinPhase = 0.35;   // a phase stays readable at least 
     }
     if (scene_is_carplay_url(url)) {
         [self handleCarPlayURL:url completion:requester broughtToFront:broughtToFront];
+        return;
+    }
+    if (scene_is_ttl_url(url)) {
+        [self handleTTLURL:url completion:requester];
         return;
     }
     if (![url.host.lowercaseString isEqualToString:@"location-services"]) {
